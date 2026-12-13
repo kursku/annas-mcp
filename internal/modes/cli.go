@@ -130,7 +130,7 @@ func StartCLI() {
 				Format: format,
 			}
 
-			err = book.Download(env.SecretKey, env.DownloadPath, timeout)
+			fullPath, err := book.Download(env.SecretKey, env.DownloadPath, timeout)
 			if err != nil {
 				l.Error("Download command failed",
 					zap.String("bookHash", bookHash),
@@ -140,13 +140,11 @@ func StartCLI() {
 				return fmt.Errorf("failed to download book: %w", err)
 			}
 
-			fullPath := filepath.Join(env.DownloadPath, filename)
 			fmt.Printf("Book downloaded successfully to: %s\n", fullPath)
 
 			l.Info("Download command completed successfully",
 				zap.String("bookHash", bookHash),
-				zap.String("downloadPath", env.DownloadPath),
-				zap.String("filename", filename),
+				zap.String("path", fullPath),
 			)
 
 			return nil
@@ -247,17 +245,18 @@ func StartCLI() {
 					Title:  paper.Title,
 					Format: "pdf",
 				}
-				if err := book.Download(env.SecretKey, env.DownloadPath, timeout); err == nil {
-					fmt.Printf("Article downloaded successfully to: %s\n", env.DownloadPath)
+				filePath, dlErr := book.Download(env.SecretKey, env.DownloadPath, timeout)
+				if dlErr == nil {
+					fmt.Printf("Article downloaded successfully to: %s\n", filePath)
 					l.Info("Article downloaded via fast download",
 						zap.String("doi", doi),
-						zap.String("path", env.DownloadPath),
+						zap.String("path", filePath),
 					)
 					return nil
 				}
 				l.Warn("Fast download failed, trying SciDB download",
 					zap.String("doi", doi),
-					zap.Error(err),
+					zap.Error(dlErr),
 				)
 			}
 

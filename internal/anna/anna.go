@@ -1,6 +1,8 @@
 package anna
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
 	"net/url"
 
@@ -337,7 +339,9 @@ func FindArticle(query string, timeout time.Duration) ([]*Paper, error) {
 	return paperListParsed, nil
 }
 
-func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) error {
+// Download saves the book and returns the written file path. The extension comes from
+// the file content when recognised, since an MD5 maps to one fixed format.
+func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) (string, error) {
 	l := logger.GetLogger()
 
 	annasBaseURL := env.GetAnnasBaseURL()
@@ -354,7 +358,7 @@ func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) err
 
 	resp, err := client.Get(apiURL)
 	if err != nil {
-		return fmt.Errorf("failed to fetch download URL: %w", err)
+		return "", fmt.Errorf("failed to fetch download URL: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -362,21 +366,21 @@ func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) err
 	if resp.StatusCode != http.StatusOK {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 512))
 		if readErr != nil {
-			return fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, resp.Status)
+			return "", fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, resp.Status)
 		}
-		return fmt.Errorf("API request failed with status %d: %s (body: %s)", resp.StatusCode, resp.Status, string(body))
+		return "", fmt.Errorf("API request failed with status %d: %s (body: %s)", resp.StatusCode, resp.Status, string(body))
 	}
 
 	var apiResp fastDownloadResponse
 	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return fmt.Errorf("failed to decode API response: %w", err)
+		return "", fmt.Errorf("failed to decode API response: %w", err)
 	}
 
 	if apiResp.DownloadURL == "" {
 		if apiResp.Error != "" {
-			return fmt.Errorf("API error: %s", apiResp.Error)
+			return "", fmt.Errorf("API error: %s", apiResp.Error)
 		}
-		return errors.New("API returned empty download URL")
+		return "", errors.New("API returned empty download URL")
 	}
 
 	// Second API call: download the file
@@ -384,13 +388,13 @@ func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) err
 
 	downloadResp, err := client.Get(apiResp.DownloadURL)
 	if err != nil {
-		return fmt.Errorf("failed to download file: %w", err)
+		return "", fmt.Errorf("failed to download file: %w", err)
 	}
 	defer downloadResp.Body.Close()
 
 	// Validate download status code
 	if downloadResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed with status %d: %s", downloadResp.StatusCode, downloadResp.Status)
+		return "", fmt.Errorf("download failed with status %d: %s", downloadResp.StatusCode, downloadResp.Status)
 	}
 
 	// Sanitize filename to prevent path traversal and invalid characters
@@ -399,9 +403,18 @@ func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) err
 		safeTitle = "untitled"
 	}
 
-	format := strings.ToLower(b.Format)
-	if format == "" {
-		format = "bin"
+	body := bufio.NewReader(downloadResp.Body)
+	head, err := body.Peek(512)
+	if err != nil && !errors.Is(err, io.EOF) { // EOF just means a body shorter than 512 bytes
+		return "", fmt.Errorf("failed to read download header: %w", err)
+	}
+	format, err := resolveBookFormat(head, b.Format)
+	if err != nil {
+		return "", err
+	}
+	if requested := strings.ToLower(b.Format); requested != "" && requested != format {
+		l.Info("Saving with detected format instead of requested one",
+			zap.String("requested", requested), zap.String("detected", format))
 	}
 
 	filename := safeTitle + "." + format
@@ -412,7 +425,7 @@ func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) err
 	// Create the file
 	out, err := os.Create(filePath)
 	if err != nil {
-		return fmt.Errorf("failed to create file: %w", err)
+		return "", fmt.Errorf("failed to create file: %w", err)
 	}
 
 	// Setup cleanup on error
@@ -431,14 +444,14 @@ func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) err
 	}()
 
 	// Copy the downloaded content
-	written, err := io.Copy(out, downloadResp.Body)
+	written, err := io.Copy(out, body)
 	if err != nil {
-		return fmt.Errorf("failed to write file (wrote %d bytes): %w", written, err)
+		return "", fmt.Errorf("failed to write file (wrote %d bytes): %w", written, err)
 	}
 
 	// Sync to disk to ensure data is written
 	if err := out.Sync(); err != nil {
-		return fmt.Errorf("failed to sync file to disk: %w", err)
+		return "", fmt.Errorf("failed to sync file to disk: %w", err)
 	}
 
 	success = true
@@ -447,7 +460,7 @@ func (b *Book) Download(secretKey, folderPath string, timeout time.Duration) err
 		zap.Int64("bytes", written),
 	)
 
-	return nil
+	return filePath, nil
 }
 
 func LookupDOI(doi string, timeout time.Duration) (*Paper, error) {
@@ -683,4 +696,52 @@ func (b *Book) ToJSON() (string, error) {
 	}
 
 	return string(data), nil
+}
+
+// resolveBookFormat picks the file extension. A specific signature (pdf, epub, djvu,
+// fb2) always wins. Generic containers (zip, rar, mobi) only replace the requested
+// format when it is empty or "pdf", which the missing %PDF header contradicts; this
+// keeps requests like docx, cbz or azw3. HTML or empty bodies are errors pages, not books.
+func resolveBookFormat(head []byte, requested string) (string, error) {
+	trimmed := bytes.ToLower(bytes.TrimSpace(head))
+	if len(trimmed) == 0 {
+		return "", errors.New("download returned an empty body")
+	}
+	if bytes.HasPrefix(trimmed, []byte("<!doctype html")) || bytes.HasPrefix(trimmed, []byte("<html")) {
+		return "", fmt.Errorf("download returned an HTML page instead of a book: %.200s", head)
+	}
+	requested = strings.ToLower(requested)
+	switch detected := detectBookFormat(head); detected {
+	case "pdf", "epub", "djvu", "fb2":
+		return detected, nil
+	case "zip", "rar", "mobi":
+		if requested == "" || requested == "pdf" {
+			return detected, nil
+		}
+	}
+	if requested == "" {
+		return "bin", nil
+	}
+	return requested, nil
+}
+
+// detectBookFormat maps a file's first bytes to an extension, or "" if unknown.
+func detectBookFormat(head []byte) string {
+	switch {
+	case bytes.HasPrefix(head, []byte("%PDF")):
+		return "pdf"
+	case bytes.HasPrefix(head, []byte("PK")) && bytes.Contains(head, []byte("application/epub+zip")):
+		return "epub"
+	case len(head) >= 68 && string(head[60:68]) == "BOOKMOBI":
+		return "mobi"
+	case bytes.HasPrefix(head, []byte("AT&TFORM")):
+		return "djvu"
+	case bytes.Contains(head, []byte("<FictionBook")):
+		return "fb2"
+	case bytes.HasPrefix(head, []byte("PK")):
+		return "zip"
+	case bytes.HasPrefix(head, []byte("Rar!")):
+		return "rar"
+	}
+	return ""
 }

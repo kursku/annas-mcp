@@ -101,7 +101,7 @@ func BookDownloadTool(ctx context.Context, cc *mcp.ServerSession, params *mcp.Ca
 		Format: format,
 	}
 
-	err = book.Download(secretKey, downloadPath, timeout)
+	filePath, err := book.Download(secretKey, downloadPath, timeout)
 	if err != nil {
 		l.Error("Download command failed",
 			zap.String("bookHash", params.Arguments.BookHash),
@@ -118,7 +118,7 @@ func BookDownloadTool(ctx context.Context, cc *mcp.ServerSession, params *mcp.Ca
 
 	return &mcp.CallToolResultFor[any]{
 		Content: []mcp.Content{&mcp.TextContent{
-			Text: "Book downloaded successfully to path: " + downloadPath,
+			Text: "Book downloaded successfully to: " + filePath,
 		}},
 	}, nil
 }
@@ -225,7 +225,7 @@ func ArticleDownloadTool(ctx context.Context, cc *mcp.ServerSession, params *mcp
 			Title:  paper.Title,
 			Format: "pdf",
 		}
-		if err := book.Download(env.SecretKey, env.DownloadPath, timeout); err != nil {
+		if filePath, err := book.Download(env.SecretKey, env.DownloadPath, timeout); err != nil {
 			l.Warn("Fast download failed, trying SciDB download",
 				zap.String("doi", params.Arguments.DOI),
 				zap.Error(err),
@@ -233,11 +233,11 @@ func ArticleDownloadTool(ctx context.Context, cc *mcp.ServerSession, params *mcp
 		} else {
 			l.Info("Paper downloaded via fast download",
 				zap.String("doi", params.Arguments.DOI),
-				zap.String("path", env.DownloadPath),
+				zap.String("path", filePath),
 			)
 			return &mcp.CallToolResultFor[any]{
 				Content: []mcp.Content{&mcp.TextContent{
-					Text: "Paper downloaded successfully to path: " + env.DownloadPath,
+					Text: "Paper downloaded successfully to: " + filePath,
 				}},
 			}, nil
 		}
