@@ -2,7 +2,9 @@ package modes
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,8 +23,15 @@ func StartCLI() {
 	l := logger.GetLogger()
 	defer l.Sync()
 
-	if err := godotenv.Load(); err != nil {
-		l.Warn("Error loading .env file", zap.Error(err))
+	// MCP clients spawn the binary from another working directory, so the .env next to
+	// the executable is loaded first; it wins over a .env in an arbitrary cwd.
+	var envFiles []string
+	if exe, err := os.Executable(); err == nil {
+		envFiles = append(envFiles, filepath.Join(filepath.Dir(exe), ".env"))
+	}
+	envFiles = append(envFiles, ".env")
+	for path, reason := range loadDotEnvFiles(envFiles) {
+		l.Warn("Could not load .env file", zap.String("path", path), zap.String("reason", reason))
 	}
 
 	timeout := anna.DefaultHTTPTimeout
@@ -296,4 +305,24 @@ func StartCLI() {
 	); err != nil {
 		os.Exit(1)
 	}
+}
+
+// loadDotEnvFiles loads each existing file in order. godotenv never overrides
+// variables that are already set, so earlier files and the real environment win.
+// Missing files are skipped; other failures are returned per path. Parse errors are
+// reduced to a fixed reason because godotenv quotes file contents (possibly secrets).
+func loadDotEnvFiles(paths []string) map[string]string {
+	failures := map[string]string{}
+	for _, p := range paths {
+		err := godotenv.Load(p)
+		var pathErr *fs.PathError
+		switch {
+		case err == nil, errors.Is(err, fs.ErrNotExist):
+		case errors.As(err, &pathErr):
+			failures[p] = pathErr.Err.Error()
+		default:
+			failures[p] = "invalid .env syntax"
+		}
+	}
+	return failures
 }
